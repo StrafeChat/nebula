@@ -205,8 +205,11 @@ func (s *Server) storageError(c fiber.Ctx, key string, err error) error {
 // (nil, true) when there is no usable range and the whole object should be served, and
 // (nil, false) when the header is present but unsatisfiable.
 func parseRange(h string, size int64) (*storage.ByteRange, bool) {
-	if h == "" || !strings.HasPrefix(h, "bytes=") || strings.Contains(h, ",") {
-		return nil, h == ""
+	if h == "" || strings.Contains(h, ",") {
+		return nil, true
+	}
+	if !strings.HasPrefix(h, "bytes=") {
+		return nil, false
 	}
 	spec := strings.TrimPrefix(h, "bytes=")
 	start, end, found := strings.Cut(spec, "-")
@@ -217,7 +220,7 @@ func parseRange(h string, size int64) (*storage.ByteRange, bool) {
 	switch {
 	case start == "" && end != "":
 		n, err := strconv.ParseInt(end, 10, 64)
-		if err != nil || n <= 0 {
+		if err != nil || n <= 0 || size <= 0 {
 			return nil, false
 		}
 		if n > size {
