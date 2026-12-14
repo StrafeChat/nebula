@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"time"
 
@@ -59,6 +60,14 @@ func NewS3(ctx context.Context, cfg S3Config) (*S3, error) {
 			credentials.NewStaticCredentialsProvider(cfg.AccessKeyID, cfg.SecretAccessKey, ""),
 		))
 	}
+	// Tune HTTP connection pooling for S3/R2/MinIO: Go's default MaxIdleConnsPerHost (2)
+	// causes TLS handshake churn under concurrent media loads.
+	s3Transport := http.DefaultTransport.(*http.Transport).Clone()
+	s3Transport.MaxIdleConns = 200
+	s3Transport.MaxIdleConnsPerHost = 100
+	s3Transport.IdleConnTimeout = 90 * time.Second
+	opts = append(opts, awsconfig.WithHTTPClient(&http.Client{Transport: s3Transport}))
+
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("s3: load config: %w", err)
@@ -80,7 +89,11 @@ func NewS3(ctx context.Context, cfg S3Config) (*S3, error) {
 	if prefix != "" {
 		prefix += "/"
 	}
-	st := &S3{client: client, uploader: transfermanager.New(client), bucket: cfg.Bucket, prefix: prefix}
+	uploader := transfermanager.New(client, func(o *transfermanager.Options) {
+		o.PartSizeBytes = 5 * 1024 * 1024
+		o.Concurrency = 2
+	})
+	st := &S3{client: client, uploader: uploader, bucket: cfg.Bucket, prefix: prefix}
 
 	probe, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()

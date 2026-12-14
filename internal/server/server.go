@@ -38,6 +38,10 @@ func New(cfg *config.Config, st storage.Storage) (*Server, error) {
 		// Uploads are streamed straight into the store instead of being buffered whole in
 		// memory first; with a 25 MB default limit and a bucket behind us that matters.
 		StreamRequestBody: true,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      120 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		Concurrency:       4096,
 	})
 	f.Use(fiberrecover.New())
 	f.Use(middleware.SecurityHeaders())
@@ -145,12 +149,18 @@ func (s *Server) serveObject(c fiber.Ctx, key string, headOnly bool) error {
 	if err != nil {
 		return s.storageError(c, key, err)
 	}
+	var contentLen int64
 	if rng != nil {
+		contentLen = rng.End - rng.Start + 1
 		c.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", rng.Start, rng.End, info.Size))
-		c.Set("Content-Length", strconv.FormatInt(rng.End-rng.Start+1, 10))
+		c.Set("Content-Length", strconv.FormatInt(contentLen, 10))
 		c.Status(http.StatusPartialContent)
 	} else {
-		c.Set("Content-Length", strconv.FormatInt(info.Size, 10))
+		contentLen = info.Size
+		c.Set("Content-Length", strconv.FormatInt(contentLen, 10))
+	}
+	if contentLen >= 0 && contentLen <= int64(int(^uint(0)>>1)) {
+		return c.SendStream(body, int(contentLen))
 	}
 	return c.SendStream(body)
 }
