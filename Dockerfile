@@ -30,7 +30,7 @@ FROM alpine:3.24
 
 WORKDIR /app
 
-RUN apk add --no-cache ca-certificates && update-ca-certificates
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates && update-ca-certificates
 
 COPY --from=build /app/nebula /app/nebula
 COPY --from=build /app/emoji /app/emoji
