@@ -102,3 +102,9 @@ The bundled emoji artwork keeps its own upstream licences, shipped beside each s
 **Noto Emoji** [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0), **OpenMoji**
 [CC-BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The CC-BY / CC-BY-SA sets
 require attribution, which the web client shows under Settings → Appearance → Emoji.
+
+## Candidate build identity
+
+`internal/buildinfo/VERSION` is the component version. The root endpoint reports it and the
+source revision. Git builds use Go VCS metadata; source-archive container builds should pass
+`--build-arg VCS_REF=<full-commit>`. Candidate versions are not stable-release certification.

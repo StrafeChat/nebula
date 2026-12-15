@@ -4,6 +4,8 @@ FROM golang:1.26-alpine AS build
 # toolchain it asks for rather than failing an operator's first build outright.
 ENV GOTOOLCHAIN=auto
 
+ARG VCS_REF
+
 WORKDIR /app
 
 RUN apk add --no-cache ca-certificates git
@@ -13,7 +15,7 @@ RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=0 GOOS=linux go build -o nebula ./cmd/nebula
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags "-X github.com/StrafeChat/nebula/internal/buildinfo.Revision=$VCS_REF" -o nebula ./cmd/nebula
 
 # Fetch the emoji artwork sets nebula seeds into the store so the client renders emoji from
 # this instance, not a third-party CDN (scripts/fetch-emoji.sh; licences credited in the web

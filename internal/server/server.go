@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/StrafeChat/nebula/internal/buildinfo"
 	"github.com/StrafeChat/nebula/internal/config"
 	"github.com/StrafeChat/nebula/internal/middleware"
 	"github.com/StrafeChat/nebula/internal/storage"
@@ -65,10 +66,12 @@ func (s *Server) handleHealth(c fiber.Ctx) error {
 
 func (s *Server) handleRoot(c fiber.Ctx) error {
 	return c.JSON(fiber.Map{
-		"service": "nebula",
-		"role":    "strafe asset host / cdn",
-		"objects": "/v1/<path>",
-		"storage": s.st.Name(),
+		"service":  "nebula",
+		"version":  buildinfo.Version(),
+		"revision": buildinfo.Commit(),
+		"role":     "strafe asset host / cdn",
+		"objects":  "/v1/<path>",
+		"storage":  s.st.Name(),
 	})
 }
 
@@ -341,16 +344,16 @@ func constantTimeBearer(authHeader, secret string) bool {
 
 func (s *Server) ListenAndShutdown() error {
 	addr := ":" + s.cfg.Port
-	go func() {
-		log.Printf("nebula: listening on %s (storage=%s)", addr, s.st.Name())
-		if err := s.app.Listen(addr); err != nil {
-			log.Printf("nebula: server stopped: %v", err)
-		}
-	}()
-
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-	<-stop
+	defer signal.Stop(stop)
+	errc := make(chan error, 1)
+	go func() { errc <- s.app.Listen(addr) }()
+	select {
+	case err := <-errc:
+		return err
+	case <-stop:
+	}
 
 	log.Printf("nebula: shutting down...")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
