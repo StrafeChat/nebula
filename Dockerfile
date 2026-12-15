@@ -1,4 +1,4 @@
-FROM golang:1.26-alpine AS build
+FROM golang:1.26.12-alpine3.24 AS build
 
 # go.mod pins the language version; if it moves ahead of this image, fetch the
 # toolchain it asks for rather than failing an operator's first build outright.
@@ -26,7 +26,7 @@ RUN if [ "$FETCH_EMOJI" = "1" ]; then \
       apk add --no-cache bash curl tar && bash scripts/fetch-emoji.sh /app/emoji; \
     else mkdir -p /app/emoji; fi
 
-FROM alpine:3.20
+FROM alpine:3.24
 
 WORKDIR /app
 
