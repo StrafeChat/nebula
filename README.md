@@ -48,6 +48,11 @@ emoji briefly 404 (the client falls back to the system font) until the first see
 A seed error is logged, never fatal. Building offline (`--build-arg FETCH_EMOJI=0`) or with
 `SEED_EMOJI=false` simply serves no bundled emoji.
 
+The bundled artwork is Twemoji 17.0.3, OpenMoji 17.0.0 and Noto Emoji commit
+`3f09871afd5de7289104b2feb6192f5c196af32a`. To upgrade an existing instance, rebuild
+and restart nebula; its changed `VERSION` marker makes it refresh the stored artwork.
+For a source checkout, run `./scripts/fetch-emoji.sh` before restarting instead.
+
 ## Configuration
 
 Environment variables only, no config file.

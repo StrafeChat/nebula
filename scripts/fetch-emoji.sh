@@ -21,11 +21,11 @@ set -euo pipefail
 
 # Pinned versions. Bump these (and the web client's EMOJI_ATTRIBUTIONS / CREDITS.md) together
 # when upgrading a set; changing VERSION makes nebula re-seed on its next start.
-TWEMOJI_REF="${TWEMOJI_REF:-v16.0.1}"
-OPENMOJI_VER="${OPENMOJI_VER:-15.1.0}"
+TWEMOJI_REF="${TWEMOJI_REF:-v17.0.3}"
+OPENMOJI_VER="${OPENMOJI_VER:-17.0.0}"
 # noto-emoji publishes no asset release tags; pin a commit for a reproducible build. `main`
-# is the moving default - override NOTO_REF with a 40-char commit SHA in CI/release builds.
-NOTO_REF="${NOTO_REF:-main}"
+# would not change the VERSION marker when upstream changes, leaving existing stores stale.
+NOTO_REF="${NOTO_REF:-3f09871afd5de7289104b2feb6192f5c196af32a}"
 
 OUT_DIR="${1:-./emoji}"
 
