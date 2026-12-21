@@ -1,7 +1,9 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -14,11 +16,14 @@ type Config struct {
 	CORSOrigins        []string
 	CacheControlMaxAge int // seconds for successful GET/HEAD
 
-	// StorageBackend is "fs" (default: files under DataDir) or "s3" (any S3-compatible
-	// bucket, for instances whose uploads outgrow a disk).
+	// StorageBackend is "fs" (default: files under DataDir), "s3" (one S3-compatible
+	// bucket), or "s3_replicated" (quorum-replicated multi-region S3 buckets).
 	StorageBackend string
 	DataDir        string
 	S3             S3Config
+	S3Replicas     []S3ReplicaConfig
+	S3WriteQuorum  int
+	S3LocalReplica string
 
 	// SeedEmoji, when true (the default), copies the bundled Unicode emoji sets into the
 	// store on start so the web client renders emoji from this instance rather than a
@@ -36,6 +41,18 @@ type S3Config struct {
 	AccessKeyID     string
 	SecretAccessKey string
 	ForcePathStyle  bool // required by MinIO and most self-hosted services
+}
+
+// S3ReplicaConfig describes one replica in S3_REPLICAS_JSON when StorageBackend is "s3_replicated".
+type S3ReplicaConfig struct {
+	Name            string `json:"name"`
+	Bucket          string `json:"bucket"`
+	Region          string `json:"region"`
+	Endpoint        string `json:"endpoint"`
+	Prefix          string `json:"prefix"`
+	AccessKeyID     string `json:"access_key_id"`
+	SecretAccessKey string `json:"secret_access_key"`
+	ForcePathStyle  bool   `json:"force_path_style"`
 }
 
 func Load() (*Config, error) {
@@ -62,6 +79,8 @@ func Load() (*Config, error) {
 			SecretAccessKey: getEnvString("S3_SECRET_ACCESS_KEY", ""),
 			ForcePathStyle:  getEnvBool("S3_FORCE_PATH_STYLE", false),
 		},
+		S3WriteQuorum:  getEnvInt("S3_WRITE_QUORUM", 0),
+		S3LocalReplica: getEnvString("S3_LOCAL_REPLICA", ""),
 	}
 	switch cfg.StorageBackend {
 	case "fs":
@@ -69,8 +88,39 @@ func Load() (*Config, error) {
 		if cfg.S3.Bucket == "" {
 			return nil, errors.New("STORAGE_BACKEND=s3 requires S3_BUCKET")
 		}
+	case "s3_replicated":
+		raw := strings.TrimSpace(os.Getenv("S3_REPLICAS_JSON"))
+		if raw == "" {
+			return nil, errors.New("STORAGE_BACKEND=s3_replicated requires S3_REPLICAS_JSON")
+		}
+		var parsed []S3ReplicaConfig
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			return nil, fmt.Errorf("S3_REPLICAS_JSON: %w", err)
+		}
+		if len(parsed) < 2 {
+			return nil, errors.New("STORAGE_BACKEND=s3_replicated requires at least 2 replicas in S3_REPLICAS_JSON")
+		}
+		for i := range parsed {
+			parsed[i].Name = strings.TrimSpace(parsed[i].Name)
+			parsed[i].Bucket = strings.TrimSpace(parsed[i].Bucket)
+			parsed[i].Region = strings.TrimSpace(parsed[i].Region)
+			if parsed[i].Region == "" {
+				parsed[i].Region = "us-east-1"
+			}
+			parsed[i].Endpoint = strings.TrimSpace(parsed[i].Endpoint)
+			parsed[i].Prefix = strings.TrimSpace(parsed[i].Prefix)
+			parsed[i].AccessKeyID = strings.TrimSpace(parsed[i].AccessKeyID)
+			parsed[i].SecretAccessKey = strings.TrimSpace(parsed[i].SecretAccessKey)
+			if parsed[i].Name == "" || parsed[i].Bucket == "" {
+				return nil, fmt.Errorf("S3_REPLICAS_JSON[%d] requires name and bucket", i)
+			}
+		}
+		if cfg.S3WriteQuorum < 0 || cfg.S3WriteQuorum > len(parsed) {
+			return nil, fmt.Errorf("S3_WRITE_QUORUM=%d is out of range for %d replicas", cfg.S3WriteQuorum, len(parsed))
+		}
+		cfg.S3Replicas = parsed
 	default:
-		return nil, errors.New("STORAGE_BACKEND must be fs or s3, got " + cfg.StorageBackend)
+		return nil, errors.New("STORAGE_BACKEND must be fs, s3, or s3_replicated, got " + cfg.StorageBackend)
 	}
 	if cfg.Port == "" {
 		return nil, errors.New("PORT is empty")

@@ -61,6 +61,26 @@ func newStorage(cfg *config.Config) (storage.Storage, error) {
 			SecretAccessKey: cfg.S3.SecretAccessKey,
 			ForcePathStyle:  cfg.S3.ForcePathStyle,
 		})
+	case "s3_replicated":
+		replicas := make([]storage.NamedS3Config, len(cfg.S3Replicas))
+		for i, r := range cfg.S3Replicas {
+			replicas[i] = storage.NamedS3Config{
+				Name: r.Name,
+				S3: storage.S3Config{
+					Bucket:          r.Bucket,
+					Region:          r.Region,
+					Endpoint:        r.Endpoint,
+					Prefix:          r.Prefix,
+					AccessKeyID:     r.AccessKeyID,
+					SecretAccessKey: r.SecretAccessKey,
+					ForcePathStyle:  r.ForcePathStyle,
+				},
+			}
+		}
+		return storage.NewReplicatedS3(context.Background(), replicas, storage.ReplicatedOptions{
+			WriteQuorum:  cfg.S3WriteQuorum,
+			LocalReplica: cfg.S3LocalReplica,
+		})
 	default:
 		return storage.NewFS(cfg.DataDir)
 	}

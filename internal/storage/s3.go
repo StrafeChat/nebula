@@ -48,6 +48,27 @@ type S3 struct {
 // NewS3 connects and verifies the bucket is reachable, so a typo in the configuration is
 // a startup error with the real cause rather than a 500 on the first upload.
 func NewS3(ctx context.Context, cfg S3Config) (*S3, error) {
+	st, err := newS3Client(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := st.Ping(ctx); err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+// Ping verifies the configured S3 bucket is reachable via HeadBucket.
+func (s *S3) Ping(ctx context.Context) error {
+	probe, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if _, err := s.client.HeadBucket(probe, &s3.HeadBucketInput{Bucket: aws.String(s.bucket)}); err != nil {
+		return fmt.Errorf("s3: bucket %q not reachable: %w", s.bucket, err)
+	}
+	return nil
+}
+
+func newS3Client(ctx context.Context, cfg S3Config) (*S3, error) {
 	if cfg.Bucket == "" {
 		return nil, errors.New("s3: bucket is required")
 	}
@@ -93,14 +114,7 @@ func NewS3(ctx context.Context, cfg S3Config) (*S3, error) {
 		o.PartSizeBytes = 5 * 1024 * 1024
 		o.Concurrency = 2
 	})
-	st := &S3{client: client, uploader: uploader, bucket: cfg.Bucket, prefix: prefix}
-
-	probe, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	if _, err := client.HeadBucket(probe, &s3.HeadBucketInput{Bucket: aws.String(cfg.Bucket)}); err != nil {
-		return nil, fmt.Errorf("s3: bucket %q not reachable: %w", cfg.Bucket, err)
-	}
-	return st, nil
+	return &S3{client: client, uploader: uploader, bucket: cfg.Bucket, prefix: prefix}, nil
 }
 
 func (s *S3) Name() string { return "s3" }
