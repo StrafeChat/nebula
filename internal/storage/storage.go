@@ -60,6 +60,12 @@ type LocalPath interface {
 	Path(key string) (string, error)
 }
 
+// Lister is implemented by backends that can enumerate stored keys under a prefix
+// (used by multi-region anti-entropy repair).
+type Lister interface {
+	List(ctx context.Context, prefix string, fn func(key string) error) error
+}
+
 // CleanKey normalises and validates a key: no leading/trailing slashes, no empty segments,
 // no "." or ".." segments, no NUL. Returns ErrInvalidKey otherwise. Both backends apply it,
 // so a traversal attempt is refused identically whether the store is a directory or a bucket.

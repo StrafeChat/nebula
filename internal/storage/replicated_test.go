@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -103,6 +104,26 @@ func (f *fakeReplica) has(key string) bool {
 	defer f.mu.Unlock()
 	_, ok := f.objs[key]
 	return ok
+}
+
+func (f *fakeReplica) List(_ context.Context, prefix string, fn func(key string) error) error {
+	if f.down.Load() {
+		return errReplicaDown
+	}
+	f.mu.Lock()
+	var keys []string
+	for k := range f.objs {
+		if prefix == "" || strings.HasPrefix(k, prefix) {
+			keys = append(keys, k)
+		}
+	}
+	f.mu.Unlock()
+	for _, k := range keys {
+		if err := fn(k); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func TestReplicatedThreeWayQuorumFailoverAndRollback(t *testing.T) {
@@ -225,4 +246,87 @@ func TestReplicatedConcurrentAccess(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestReplicatedAntiEntropyRepairAndZombieSafety(t *testing.T) {
+	ctx := context.Background()
+	stlouis := newFakeReplica("stlouis")
+	germany := newFakeReplica("germany")
+	third := newFakeReplica("third")
+
+	rep, err := NewReplicated([]NamedReplica{
+		{Name: "stlouis", Store: stlouis},
+		{Name: "germany", Store: germany},
+		{Name: "third", Store: third},
+	}, ReplicatedOptions{LocalReplica: "stlouis"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep.disableAsync = true
+
+	// 1. Write object A on all 3, then take stlouis offline and delete A (quorum delete on germany+third).
+	// stlouis still holds a stale zombie copy of A.
+	if _, err := rep.Put(ctx, "attachments/deleted.bin", bytes.NewReader([]byte("gone")), 4, "text/plain"); err != nil {
+		t.Fatal(err)
+	}
+	stlouis.down.Store(true)
+	if err := rep.Delete(ctx, "attachments/deleted.bin"); err != nil {
+		t.Fatalf("quorum Delete while stlouis down: %v", err)
+	}
+
+	// 2. While stlouis is still offline, write object B (quorum write on germany+third).
+	if _, err := rep.Put(ctx, "attachments/missed.bin", bytes.NewReader([]byte("catchup")), 7, "application/octet-stream"); err != nil {
+		t.Fatalf("quorum Put while stlouis down: %v", err)
+	}
+
+	// 3. Bring stlouis back online and run Repair without pruning:
+	//    - missed.bin (2/3 present) MUST be copied onto stlouis.
+	//    - deleted.bin (1/3 zombie on stlouis) MUST NOT be resurrected onto germany/third.
+	stlouis.down.Store(false)
+	stats, err := rep.Repair(ctx, "attachments/", RepairOptions{PruneMinorityOrphans: false})
+	if err != nil {
+		t.Fatalf("Repair: %v", err)
+	}
+	if stats.Repaired != 1 || stats.Pruned != 0 || stats.Errors != 0 {
+		t.Fatalf("unexpected Repair stats: %+v", stats)
+	}
+	if !stlouis.has("attachments/missed.bin") {
+		t.Fatalf("expected missed.bin repaired onto stlouis")
+	}
+	if germany.has("attachments/deleted.bin") || third.has("attachments/deleted.bin") {
+		t.Fatalf("Repair must NEVER resurrect quorum-deleted zombie object")
+	}
+
+	// 4. Run Repair with PruneMinorityOrphans=true (all 3 reachable): zombie deleted.bin is pruned from stlouis.
+	stats, err = rep.Repair(ctx, "attachments/", RepairOptions{PruneMinorityOrphans: true})
+	if err != nil {
+		t.Fatalf("Repair with prune: %v", err)
+	}
+	if stats.Pruned != 1 || stats.Repaired != 0 || stats.Errors != 0 {
+		t.Fatalf("unexpected prune stats: %+v", stats)
+	}
+	if stlouis.has("attachments/deleted.bin") {
+		t.Fatalf("expected minority zombie pruned from stlouis")
+	}
+
+	// 5. Read-repair heals a quorum-present object asynchronously when local replica misses it.
+	rep.disableAsync = false
+	_ = stlouis.Delete(ctx, "attachments/missed.bin")
+	rc, _, err := rep.Open(ctx, "attachments/missed.bin", nil)
+	if err != nil {
+		t.Fatalf("Open failover: %v", err)
+	}
+	_, _ = io.ReadAll(rc)
+	_ = rc.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if stlouis.has("attachments/missed.bin") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !stlouis.has("attachments/missed.bin") {
+		t.Fatalf("expected background read-repair to heal stlouis")
+	}
 }

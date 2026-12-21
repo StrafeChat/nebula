@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 )
 
 // ErrInsufficientReplicas is returned when a write or delete cannot reach the
@@ -39,9 +40,11 @@ type ReplicatedOptions struct {
 // with quorum enforcement, rolls back failed sub-quorum puts, and fails over
 // reads across healthy replicas while distinguishing true ErrNotFound from outages.
 type Replicated struct {
-	replicas    []NamedReplica
-	writeQuorum int
-	readOrder   []int
+	replicas     []NamedReplica
+	writeQuorum  int
+	readOrder    []int
+	repairSem    chan struct{}
+	disableAsync bool
 }
 
 // NewReplicated constructs a quorum-replicated Storage over replicas.
@@ -89,6 +92,7 @@ func NewReplicated(replicas []NamedReplica, opts ReplicatedOptions) (*Replicated
 		replicas:    cleaned,
 		writeQuorum: quorum,
 		readOrder:   readOrder,
+		repairSem:   make(chan struct{}, 4),
 	}, nil
 }
 
@@ -164,26 +168,174 @@ func (r *Replicated) Open(ctx context.Context, key string, rng *ByteRange) (io.R
 	if err != nil {
 		return nil, ObjectInfo{}, err
 	}
-	notFound := 0
+	var missing []int
 	var errs []error
 	for _, idx := range r.readOrder {
 		rc, info, err := r.replicas[idx].Store.Open(ctx, key, rng)
 		if err == nil {
+			if len(missing) > 0 && !r.disableAsync {
+				r.triggerReadRepair(key, idx, missing)
+			}
 			return rc, info, nil
 		}
 		if errors.Is(err, ErrNotFound) {
-			notFound++
+			missing = append(missing, idx)
 			continue
 		}
 		errs = append(errs, fmt.Errorf("%s: %w", r.replicas[idx].Name, err))
 	}
-	if notFound >= r.writeQuorum {
+	if len(missing) >= r.writeQuorum {
 		return nil, ObjectInfo{}, ErrNotFound
 	}
 	if len(errs) > 0 {
 		return nil, ObjectInfo{}, fmt.Errorf("%w: %w", ErrInsufficientReplicas, errors.Join(errs...))
 	}
 	return nil, ObjectInfo{}, ErrNotFound
+}
+
+// triggerReadRepair asynchronously copies key from sourceIdx onto missing replicas,
+// only if at least writeQuorum replicas hold the key (preventing resurrection of
+// quorum-deleted objects).
+func (r *Replicated) triggerReadRepair(key string, sourceIdx int, missing []int) {
+	select {
+	case r.repairSem <- struct{}{}:
+	default:
+		return
+	}
+	targets := append([]int(nil), missing...)
+	go func() {
+		defer func() { <-r.repairSem }()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		// Confirm quorum presence before repairing so a 1-of-3 deleted orphan is never resurrected.
+		present := 0
+		for i := range r.replicas {
+			if _, err := r.replicas[i].Store.Stat(ctx, key); err == nil {
+				present++
+			}
+		}
+		if present < r.writeQuorum {
+			return
+		}
+		_ = r.copyKey(ctx, key, sourceIdx, targets)
+	}()
+}
+
+func (r *Replicated) copyKey(ctx context.Context, key string, sourceIdx int, targets []int) error {
+	rc, info, err := r.replicas[sourceIdx].Store.Open(ctx, key, nil)
+	if err != nil {
+		return err
+	}
+	data, readErr := io.ReadAll(rc)
+	_ = rc.Close()
+	if readErr != nil {
+		return readErr
+	}
+	var errs []error
+	for _, idx := range targets {
+		if _, err := r.replicas[idx].Store.Put(ctx, key, bytes.NewReader(data), int64(len(data)), info.ContentType); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", r.replicas[idx].Name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// RepairOptions controls explicit anti-entropy reconciliation across replicas.
+type RepairOptions struct {
+	// PruneMinorityOrphans, when true, deletes keys present on fewer than WriteQuorum
+	// replicas (only when all replicas were reachable during the scan), cleaning up
+	// objects that were deleted on quorum while a minority replica was offline.
+	PruneMinorityOrphans bool
+}
+
+// RepairStats summarizes one anti-entropy Repair pass.
+type RepairStats struct {
+	Scanned  int
+	Repaired int
+	Pruned   int
+	Errors   int
+}
+
+// Repair reconciles all keys under prefix across replicas. Every replica must implement
+// Lister and at least WriteQuorum replicas must complete listing. Keys present on at
+// least WriteQuorum replicas are copied onto any reachable replica missing them; keys
+// present on fewer than WriteQuorum replicas are never copied (preventing zombie
+// resurrection) and are pruned when PruneMinorityOrphans is set and all replicas responded.
+func (r *Replicated) Repair(ctx context.Context, prefix string, opts RepairOptions) (RepairStats, error) {
+	var stats RepairStats
+	reachable := make([]bool, len(r.replicas))
+	presentOn := make(map[string]map[int]struct{})
+	reachableCount := 0
+	var listErrs []error
+
+	for i, rep := range r.replicas {
+		lister, ok := rep.Store.(Lister)
+		if !ok {
+			return stats, fmt.Errorf("storage: replica %q does not support List", rep.Name)
+		}
+		err := lister.List(ctx, prefix, func(key string) error {
+			m := presentOn[key]
+			if m == nil {
+				m = make(map[int]struct{}, len(r.replicas))
+				presentOn[key] = m
+			}
+			m[i] = struct{}{}
+			return nil
+		})
+		if err != nil {
+			listErrs = append(listErrs, fmt.Errorf("%s: %w", rep.Name, err))
+			continue
+		}
+		reachable[i] = true
+		reachableCount++
+	}
+	if reachableCount < r.writeQuorum {
+		return stats, fmt.Errorf("%w (listed %d/%d, need %d): %w", ErrInsufficientReplicas, reachableCount, len(r.replicas), r.writeQuorum, errors.Join(listErrs...))
+	}
+
+	allReachable := reachableCount == len(r.replicas)
+	for key, holders := range presentOn {
+		stats.Scanned++
+		if len(holders) >= r.writeQuorum {
+			sourceIdx := -1
+			var missing []int
+			for i := range r.replicas {
+				if !reachable[i] {
+					continue
+				}
+				if _, ok := holders[i]; ok {
+					if sourceIdx < 0 {
+						sourceIdx = i
+					}
+				} else {
+					missing = append(missing, i)
+				}
+			}
+			if len(missing) == 0 || sourceIdx < 0 {
+				continue
+			}
+			if err := r.copyKey(ctx, key, sourceIdx, missing); err != nil {
+				stats.Errors++
+			} else {
+				stats.Repaired++
+			}
+			continue
+		}
+		if opts.PruneMinorityOrphans && allReachable {
+			prunedAny := false
+			for idx := range holders {
+				if err := r.replicas[idx].Store.Delete(ctx, key); err != nil && !errors.Is(err, ErrNotFound) {
+					stats.Errors++
+				} else {
+					prunedAny = true
+				}
+			}
+			if prunedAny {
+				stats.Pruned++
+			}
+		}
+	}
+	return stats, nil
 }
 
 func (r *Replicated) Put(ctx context.Context, key string, body io.Reader, size int64, contentType string) (int64, error) {

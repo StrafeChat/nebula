@@ -235,6 +235,39 @@ func (s *S3) Delete(ctx context.Context, key string) error {
 	return nil
 }
 
+// List enumerates all keys under prefix (relative to s.prefix) via ListObjectsV2.
+func (s *S3) List(ctx context.Context, prefix string, fn func(key string) error) error {
+	cleanPrefix := strings.TrimLeft(strings.TrimSpace(prefix), "/")
+	fullPrefix := s.prefix + cleanPrefix
+	pager := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
+		Bucket: aws.String(s.bucket),
+		Prefix: aws.String(fullPrefix),
+	})
+	for pager.HasMorePages() {
+		page, err := pager.NextPage(ctx)
+		if err != nil {
+			return fmt.Errorf("s3: list %q: %w", fullPrefix, err)
+		}
+		for _, obj := range page.Contents {
+			raw := aws.ToString(obj.Key)
+			if s.prefix != "" {
+				if !strings.HasPrefix(raw, s.prefix) {
+					continue
+				}
+				raw = strings.TrimPrefix(raw, s.prefix)
+			}
+			rel, err := CleanKey(raw)
+			if err != nil {
+				continue
+			}
+			if err := fn(rel); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // mapS3Error turns the SDK's "no such key" family into ErrNotFound and leaves the rest.
 func mapS3Error(err error) error {
 	var nsk *types.NoSuchKey
