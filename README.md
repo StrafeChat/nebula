@@ -89,7 +89,7 @@ smaller quorums are rejected. This count also governs reads. GET and HEAD ask
 replicas in parallel and require agreement on the same upload, or on absence.
 `S3_LOCAL_REPLICA` prefers a local body among the replicas that confirmed the
 upload. A lone surviving copy, conflicting versions, or too few positive
-responses produce a storage error, not stale bytes or a guessed 404.
+responses produce HTTP 503 (Service Unavailable) with no-store, not stale bytes or a guessed 404.
 
 Each replicated PUT stores the same generation in S3 user metadata across
 providers, with one upload timestamp for stable HTTP validators after repair.
