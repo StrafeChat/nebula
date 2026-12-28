@@ -137,10 +137,11 @@ func (s *S3) Stat(ctx context.Context, key string) (ObjectInfo, error) {
 		return ObjectInfo{}, mapS3Error(err)
 	}
 	return ObjectInfo{
-		Size:        aws.ToInt64(out.ContentLength),
-		ModTime:     aws.ToTime(out.LastModified),
-		ContentType: aws.ToString(out.ContentType),
-		ETag:        aws.ToString(out.ETag),
+		Size:           aws.ToInt64(out.ContentLength),
+		ModTime:        aws.ToTime(out.LastModified),
+		ContentType:    aws.ToString(out.ContentType),
+		ETag:           aws.ToString(out.ETag),
+		replicaVersion: out.Metadata[replicaMetadataKey],
 	}, nil
 }
 
@@ -158,10 +159,11 @@ func (s *S3) Open(ctx context.Context, key string, rng *ByteRange) (io.ReadClose
 		return nil, ObjectInfo{}, mapS3Error(err)
 	}
 	info := ObjectInfo{
-		Size:        aws.ToInt64(out.ContentLength),
-		ModTime:     aws.ToTime(out.LastModified),
-		ContentType: aws.ToString(out.ContentType),
-		ETag:        aws.ToString(out.ETag),
+		Size:           aws.ToInt64(out.ContentLength),
+		ModTime:        aws.ToTime(out.LastModified),
+		ContentType:    aws.ToString(out.ContentType),
+		ETag:           aws.ToString(out.ETag),
+		replicaVersion: out.Metadata[replicaMetadataKey],
 	}
 	// For a ranged read ContentLength is the range's length; the caller wants the whole
 	// object's size to build Content-Range, which S3 reports in that same header.
@@ -187,11 +189,20 @@ func totalFromContentRange(h string) (int64, bool) {
 }
 
 func (s *S3) Put(ctx context.Context, key string, body io.Reader, _ int64, contentType string) (int64, error) {
+	return s.putObject(ctx, key, body, contentType, "", nil, nil)
+}
+
+const replicaMetadataKey = "nebula-replica-version"
+
+func (s *S3) putObject(ctx context.Context, key string, body io.Reader, contentType, version string, ifMatch, ifNoneMatch *string) (int64, error) {
 	k, err := s.objectKey(key)
 	if err != nil {
 		return 0, err
 	}
-	in := &transfermanager.UploadObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(k)}
+	in := &transfermanager.UploadObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(k), IfMatch: ifMatch, IfNoneMatch: ifNoneMatch}
+	if version != "" {
+		in.Metadata = map[string]string{replicaMetadataKey: version}
+	}
 	if contentType != "" {
 		in.ContentType = aws.String(contentType)
 	}

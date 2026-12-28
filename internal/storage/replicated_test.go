@@ -3,7 +3,9 @@ package storage
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -17,6 +19,7 @@ var errReplicaDown = errors.New("replica unavailable")
 type memObj struct {
 	data        []byte
 	contentType string
+	version     string
 	modTime     time.Time
 }
 
@@ -33,6 +36,11 @@ func newFakeReplica(name string) *fakeReplica {
 	return &fakeReplica{name: name, objs: make(map[string]memObj)}
 }
 
+func (o memObj) info() ObjectInfo {
+	return ObjectInfo{Size: int64(len(o.data)), ContentType: o.contentType, ModTime: o.modTime,
+		ETag: fmt.Sprintf("%x", sha256.Sum256(o.data)), replicaVersion: o.version}
+}
+
 func (f *fakeReplica) Name() string { return f.name }
 
 func (f *fakeReplica) Stat(_ context.Context, key string) (ObjectInfo, error) {
@@ -46,7 +54,7 @@ func (f *fakeReplica) Stat(_ context.Context, key string) (ObjectInfo, error) {
 	if !ok {
 		return ObjectInfo{}, ErrNotFound
 	}
-	return ObjectInfo{Size: int64(len(o.data)), ModTime: o.modTime, ContentType: o.contentType}, nil
+	return o.info(), nil
 }
 
 func (f *fakeReplica) Open(_ context.Context, key string, rng *ByteRange) (io.ReadCloser, ObjectInfo, error) {
@@ -60,7 +68,7 @@ func (f *fakeReplica) Open(_ context.Context, key string, rng *ByteRange) (io.Re
 	if !ok {
 		return nil, ObjectInfo{}, ErrNotFound
 	}
-	info := ObjectInfo{Size: int64(len(o.data)), ModTime: o.modTime, ContentType: o.contentType}
+	info := o.info()
 	data := o.data
 	if rng != nil {
 		start, end := rng.Start, rng.End
@@ -72,7 +80,11 @@ func (f *fakeReplica) Open(_ context.Context, key string, rng *ByteRange) (io.Re
 	return io.NopCloser(bytes.NewReader(bytes.Clone(data))), info, nil
 }
 
-func (f *fakeReplica) Put(_ context.Context, key string, body io.Reader, _ int64, contentType string) (int64, error) {
+func (f *fakeReplica) Put(ctx context.Context, key string, body io.Reader, _ int64, contentType string) (int64, error) {
+	return f.putObject(ctx, key, body, contentType, "", nil, nil)
+}
+
+func (f *fakeReplica) putObject(_ context.Context, key string, body io.Reader, contentType, version string, match, absent *string) (int64, error) {
 	if f.down.Load() {
 		return 0, errReplicaDown
 	}
@@ -81,8 +93,12 @@ func (f *fakeReplica) Put(_ context.Context, key string, body io.Reader, _ int64
 		return 0, err
 	}
 	f.mu.Lock()
-	f.objs[key] = memObj{data: b, contentType: contentType, modTime: time.Now().UTC()}
-	f.mu.Unlock()
+	defer f.mu.Unlock()
+	current, exists := f.objs[key]
+	if (absent != nil && exists) || (match != nil && (!exists || current.info().ETag != *match)) {
+		return 0, errors.New("precondition failed")
+	}
+	f.objs[key] = memObj{version: version, data: b, contentType: contentType, modTime: time.Now().UTC()}
 	return int64(len(b)), nil
 }
 
@@ -102,8 +118,8 @@ func (f *fakeReplica) Delete(_ context.Context, key string) error {
 func (f *fakeReplica) has(key string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	_, ok := f.objs[key]
-	return ok
+	o, ok := f.objs[key]
+	return ok && o.version != tombstone
 }
 
 func (f *fakeReplica) List(_ context.Context, prefix string, fn func(key string) error) error {
@@ -126,7 +142,7 @@ func (f *fakeReplica) List(_ context.Context, prefix string, fn func(key string)
 	return nil
 }
 
-func TestReplicatedThreeWayQuorumFailoverAndRollback(t *testing.T) {
+func TestReplicatedThreeWayQuorumFailover(t *testing.T) {
 	ctx := context.Background()
 	dallas := newFakeReplica("dallas")
 	germany := newFakeReplica("germany")
@@ -160,9 +176,6 @@ func TestReplicatedThreeWayQuorumFailoverAndRollback(t *testing.T) {
 	if string(got) != "replicated" || info.Size != int64(len(payload)) {
 		t.Fatalf("range read=%q size=%d", got, info.Size)
 	}
-	if dallas.hits.Load() != 1 || germany.hits.Load() != 0 {
-		t.Fatalf("expected local read from dallas first, hits d=%d g=%d", dallas.hits.Load(), germany.hits.Load())
-	}
 
 	// Dallas outage (1 of 3 down): read fails over to germany, put succeeds with 2/3 quorum.
 	dallas.down.Store(true)
@@ -179,13 +192,13 @@ func TestReplicatedThreeWayQuorumFailoverAndRollback(t *testing.T) {
 		t.Fatalf("expected surviving replicas to hold object")
 	}
 
-	// Majority outage (2 of 3 down): Put fails closed AND rolls back the lone healthy replica.
+	// Majority outage (2 of 3 down): Put fails closed. A partial write is not a readable generation.
 	germany.down.Store(true)
 	if _, err := rep.Put(ctx, "attachments/3/fail.bin", bytes.NewReader([]byte("nope")), 4, "text/plain"); !errors.Is(err, ErrInsufficientReplicas) {
 		t.Fatalf("Put under majority outage: got %v, want ErrInsufficientReplicas", err)
 	}
-	if third.has("attachments/3/fail.bin") {
-		t.Fatalf("sub-quorum Put must roll back partial write on surviving lone replica")
+	if rc, _, err := rep.Open(ctx, "attachments/3/fail.bin", nil); !errors.Is(err, ErrInsufficientReplicas) || rc != nil {
+		t.Fatalf("sub-quorum Put became readable: %v", err)
 	}
 
 	// Stat/Open for a missing key under majority outage returns ErrInsufficientReplicas (never false 404).
@@ -298,7 +311,7 @@ func TestReplicatedAntiEntropyRepairAndZombieSafety(t *testing.T) {
 	}
 
 	// 4. Run Repair with PruneMinorityOrphans=true (all 3 reachable): zombie deleted.bin is pruned from stlouis.
-	stats, err = rep.Repair(ctx, "attachments/", RepairOptions{PruneMinorityOrphans: true})
+	stats, err = rep.Repair(ctx, "attachments/", RepairOptions{PruneMinorityOrphans: true, WritersPaused: true})
 	if err != nil {
 		t.Fatalf("Repair with prune: %v", err)
 	}

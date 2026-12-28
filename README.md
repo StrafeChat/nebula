@@ -25,10 +25,16 @@ Everything lives under `/v1/<key>`, where the key is an ordinary path like
 | Method | Auth | Behaviour |
 | --- | --- | --- |
 | `GET /v1/<key>` | none | The object, with `Cache-Control: max-age=$CACHE_CONTROL_MAX_AGE` and `Range` support for seeking in media. |
-| `HEAD /v1/<key>` | none | Size and type without the body. |
+| `HEAD /v1/<key>` | none | The same representation headers as a full GET, without opening the object body. |
 | `PUT /v1/<key>` | `Authorization: Bearer $UPLOAD_SECRET` | Stores the body. Content type is inferred from the key's extension. |
 | `DELETE /v1/<key>` | `Authorization: Bearer $UPLOAD_SECRET` | Removes it; 404 if it was not there. |
 | `GET /health` | none | `{"ok":true,...}` plus which storage backend is live. |
+
+GET and HEAD support conditional reads on both disk and S3. Cache clients can send
+`If-None-Match` or `If-Modified-Since` to revalidate without downloading the object.
+Disk ETags are weak metadata validators; bucket ETags are preserved. A single byte
+range can be requested with GET, optionally guarded by `If-Range`. MOV, HEIC and MKV
+types are recognized even on minimal container images.
 
 The bearer check is constant-time, and with `UPLOAD_SECRET` unset both mutating methods are
 refused — a read-only CDN, which is a reasonable way to run a replica.
@@ -61,7 +67,7 @@ Environment variables only, no config file.
 | --- | --- | --- |
 | `PORT` | `4010` | Distinct from equinox's 4000 and stargate's 4001. |
 | `UPLOAD_SECRET` | *(unset)* | Shared with equinox. Unset ⇒ read-only. |
-| `STORAGE_BACKEND` | `fs` | `fs` or `s3`. Anything else is a boot error. |
+| `STORAGE_BACKEND` | `fs` | `fs`, `s3` or `s3_replicated` (see below). |
 | `DATA_DIR` | `./data` | Where `fs` keeps objects (`/data` in Docker). |
 | `HTTP_BODY_LIMIT_MB` | `25` | Upload ceiling; match equinox's attachment limit. |
 | `CORS_ORIGINS` | *(empty)* | Comma-separated. Empty mirrors any `Origin` — fine locally, list your instances in production, because federated clients `fetch()` encrypted attachments cross-origin. |
@@ -74,6 +80,41 @@ Environment variables only, no config file.
 | `S3_PREFIX` | *(empty)* | Optional key prefix inside the bucket. |
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | — | Omit to use the ambient AWS credential chain. |
 | `S3_FORCE_PATH_STYLE` | `false` | Required by MinIO and most self-hosted services. |
+
+## Replicated S3
+
+With `STORAGE_BACKEND=s3_replicated`, configure independent buckets using
+`S3_REPLICAS_JSON`. `S3_WRITE_QUORUM` defaults to a strict majority (2 of 3);
+smaller quorums are rejected. This count also governs reads. GET and HEAD ask
+replicas in parallel and require agreement on the same upload, or on absence.
+`S3_LOCAL_REPLICA` prefers a local body among the replicas that confirmed the
+upload. A lone surviving copy, conflicting versions, or too few positive
+responses produce HTTP 503 (Service Unavailable) with no-store, not stale bytes or a guessed 404.
+
+Each replicated PUT stores the same generation in S3 user metadata across
+providers, with one upload timestamp for stable HTTP validators after repair.
+Legacy replicated objects only expose the agreed ETag, not a provider-specific
+Last-Modified time. A DELETE replaces the payload with a zero-byte deletion marker,
+including on replicas where it was already missing. A subsequent PUT can
+recreate the key normally. Leave markers in place: deleting them out-of-band
+or applying an expiry lifecycle rule to this keyspace defeats the fence against
+in-flight repairs. Bucket versioning, if enabled, has its own retention policy;
+this protocol does not purge historical S3 versions. A failed operation may
+leave a minority generation; it is not served in isolation.
+
+Upgrade **all** readers, writers and sync jobs together; an older binary does
+not understand the markers. Allow user metadata and S3 conditional PUT
+(`If-None-Match: *`, and `If-Match` for offline reconciliation). Pre-upgrade
+objects need a quorum of matching ETags, sizes and content types. If providers
+use different opaque ETags for the same legacy upload, re-upload it from a
+known-good copy rather than serving an unverified one.
+
+Automatic read repair and an online `nebula-sync` can fill physically missing
+copies, but never overwrite an existing payload or a deletion marker. To
+converge divergent copies, stop **all** writers (including seeding and read
+repair), drain in-flight operations, then use `nebula-sync -writers-paused`. Add `-prune-orphans` to replace minority
+payloads with markers when every replica is reachable and a quorum confirms
+absence. These flags are operator assertions; they do not stop writers for you.
 
 ## Running it
 

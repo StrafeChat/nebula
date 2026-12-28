@@ -28,7 +28,7 @@ func NewFS(root string) (*FS, error) {
 func (f *FS) Name() string { return "fs" }
 
 // Path maps a key to an absolute path under Root, refusing anything that would resolve
-// outside it. Implements LocalPath.
+// outside it.
 func (f *FS) Path(key string) (string, error) {
 	key, err := CleanKey(key)
 	if err != nil {
@@ -90,16 +90,12 @@ func (f *FS) Open(_ context.Context, key string, rng *ByteRange) (io.ReadCloser,
 		_ = file.Close()
 		return nil, ObjectInfo{}, err
 	}
-	return &limitedFile{File: file, Reader: io.LimitReader(file, rng.End-rng.Start+1)}, info, nil
+	// Do not embed *os.File: its WriteTo would bypass the range in io.Copy.
+	return struct {
+		io.Reader
+		io.Closer
+	}{io.LimitReader(file, rng.End-rng.Start+1), file}, info, nil
 }
-
-// limitedFile reads a byte range but still closes the underlying file.
-type limitedFile struct {
-	*os.File
-	io.Reader
-}
-
-func (l *limitedFile) Read(p []byte) (int, error) { return l.Reader.Read(p) }
 
 func (f *FS) Put(_ context.Context, key string, r io.Reader, _ int64, _ string) (int64, error) {
 	p, err := f.Path(key)
