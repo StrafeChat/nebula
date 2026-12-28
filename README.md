@@ -92,7 +92,9 @@ upload. A lone surviving copy, conflicting versions, or too few positive
 responses produce a storage error, not stale bytes or a guessed 404.
 
 Each replicated PUT stores the same generation in S3 user metadata across
-providers. A DELETE replaces the payload with a zero-byte deletion marker,
+providers, with one upload timestamp for stable HTTP validators after repair.
+Legacy replicated objects only expose the agreed ETag, not a provider-specific
+Last-Modified time. A DELETE replaces the payload with a zero-byte deletion marker,
 including on replicas where it was already missing. A subsequent PUT can
 recreate the key normally. Leave markers in place: deleting them out-of-band
 or applying an expiry lifecycle rule to this keyspace defeats the fence against

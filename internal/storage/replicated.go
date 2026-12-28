@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/maphash"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -236,8 +237,17 @@ func (r *Replicated) observe(ctx context.Context, key string, all bool) ([]obser
 	return obs, version{}, errors.Join(errs...)
 }
 
-// Keep HTTP validators independent of which provider won the read.
+// Keep HTTP validators independent of which provider won the read. A copy
+// repaired today is still the upload from yesterday, even though its S3
+// Last-Modified is new. For legacy keys only the ETag is authoritative.
 func (info ObjectInfo) publicInfo() ObjectInfo {
+	info.ModTime = time.Time{}
+	if raw, ok := strings.CutPrefix(info.replicaVersion, "v1-"); ok {
+		stamp, _, found := strings.Cut(raw, "-")
+		if sec, err := strconv.ParseInt(stamp, 10, 64); found && err == nil {
+			info.ModTime = time.Unix(sec, 0).UTC()
+		}
+	}
 	if info.replicaVersion != "" {
 		if strings.HasPrefix(info.replicaVersion, "legacy:") {
 			info.ETag = strings.TrimPrefix(info.replicaVersion, "legacy:")
@@ -494,7 +504,8 @@ func (r *Replicated) Put(ctx context.Context, key string, body io.Reader, size i
 	lock := r.mutationLock(key)
 	lock.Lock()
 	defer lock.Unlock()
-	version := rand.Text()
+	// Time is for HTTP Last-Modified, never for ordering writes across regions.
+	version := fmt.Sprintf("v1-%d-%s", time.Now().Unix(), rand.Text())
 	err = r.mutate(ctx, func(i int) error {
 		_, err := r.replicas[i].Store.putObject(ctx, key, bytes.NewReader(data), contentType, version, nil, nil)
 		return err

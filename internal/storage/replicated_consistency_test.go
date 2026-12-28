@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 )
 
 const mediaKey = "attachments/1/movie.mov"
@@ -309,5 +310,44 @@ func TestEmptyLiveObjectIsNotADeletion(t *testing.T) {
 	assertReadError(t, r, ErrNotFound)
 	if err := r.Delete(t.Context(), mediaKey); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("repeat DELETE: %v", err)
+	}
+}
+
+func TestPublicValidatorsAreStableAcrossRegionalRepair(t *testing.T) {
+	a, b, c := newFakeReplica("a"), newFakeReplica("b"), newFakeReplica("c")
+	stores := []NamedReplica{{"a", a}, {"b", b}, {"c", c}}
+	r := mustReplicated(t, stores, "c")
+	mustPut(t, r, "same")
+	original, err := r.Stat(t.Context(), mediaKey)
+	if err != nil || original.ModTime.IsZero() {
+		t.Fatalf("no shared upload timestamp: %+v, %v", original, err)
+	}
+	for i, store := range []*fakeReplica{a, b, c} {
+		store.mu.Lock()
+		o := store.objs[mediaKey]
+		o.modTime = time.Unix(int64(i)+1, 0)
+		store.objs[mediaKey] = o
+		store.mu.Unlock()
+	}
+	head, err := r.Stat(t.Context(), mediaKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, get, err := r.Open(t.Context(), mediaKey, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc.Close()
+	if !head.ModTime.Equal(original.ModTime) || !get.ModTime.Equal(original.ModTime) || get.ETag != head.ETag {
+		t.Fatalf("provider changed HTTP validators: before=%+v HEAD=%+v GET=%+v", original, head, get)
+	}
+	for _, s := range []*fakeReplica{a, b, c} {
+		if _, err := s.Put(t.Context(), mediaKey, strings.NewReader("legacy"), 6, "text/plain"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	head, err = r.Stat(t.Context(), mediaKey)
+	if err != nil || !head.ModTime.IsZero() || head.ETag == "" {
+		t.Fatalf("legacy validators: %+v, %v", head, err)
 	}
 }
