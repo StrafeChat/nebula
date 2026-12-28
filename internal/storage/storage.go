@@ -52,14 +52,6 @@ type Storage interface {
 	Name() string
 }
 
-// LocalPath is implemented by backends that keep objects as files on disk, which lets the
-// HTTP layer hand the path to the framework's SendFile (kernel sendfile, ETags, ranges) and
-// skip the streaming path entirely.
-type LocalPath interface {
-	// Path returns the absolute filesystem path of key, without checking it exists.
-	Path(key string) (string, error)
-}
-
 // Lister is implemented by backends that can enumerate stored keys under a prefix
 // (used by multi-region anti-entropy repair).
 type Lister interface {

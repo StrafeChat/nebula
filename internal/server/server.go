@@ -104,7 +104,18 @@ func (s *Server) handleV1Object(c fiber.Ctx) error {
 // object is served the same way wherever it lives - and so the "force download" decision
 // below cannot be steered by a Content-Type an uploader chose.
 func contentTypeFor(key string) string {
-	if ct := mime.TypeByExtension(path.Ext(key)); ct != "" {
+	// Go's extended MIME database comes from the host, which may be empty in a
+	// minimal container. Don't make media playback depend on the base image.
+	ext := strings.ToLower(path.Ext(key))
+	switch ext {
+	case ".mov":
+		return "video/quicktime"
+	case ".heic":
+		return "image/heic"
+	case ".mkv":
+		return "video/matroska"
+	}
+	if ct := mime.TypeByExtension(ext); ct != "" {
 		return ct
 	}
 	return "application/octet-stream"
@@ -112,55 +123,71 @@ func contentTypeFor(key string) string {
 
 func (s *Server) serveObject(c fiber.Ctx, key string, headOnly bool) error {
 	ctx := c.Context()
-
-	// Files on disk go through the framework's SendFile: kernel sendfile, ETag/
-	// If-Modified-Since handling and byte ranges for free. Buckets are streamed below.
-	if local, ok := s.st.(storage.LocalPath); ok {
-		return s.serveLocalFile(c, local, key, headOnly)
-	}
-
 	info, err := s.st.Stat(ctx, key)
 	if err != nil {
 		return s.storageError(c, key, err)
 	}
-	ct := contentTypeFor(key)
-	c.Set("Content-Type", ct)
-	c.Set("Accept-Ranges", "bytes")
-	c.Set("Last-Modified", info.ModTime.UTC().Format(http.TimeFormat))
-	if info.ETag != "" {
-		c.Set("ETag", info.ETag)
+
+	var body io.ReadCloser
+	status, rng := selectRead(c, info, headOnly)
+	for attempt := 0; !headOnly && (status == http.StatusOK || status == http.StatusPartialContent); attempt++ {
+		if attempt == 2 { // Bound retries if another writer continuously replaces this key.
+			return c.SendStatus(http.StatusServiceUnavailable)
+		}
+		var actual storage.ObjectInfo
+		body, actual, err = s.st.Open(ctx, key, rng)
+		if err != nil {
+			return s.storageError(c, key, err)
+		}
+		// A PUT or replica failover can change the representation between Stat and
+		// Open. Never send new bytes with an old validator, range or length.
+		if info.Size == actual.Size && info.ModTime.Equal(actual.ModTime) && info.ETag == actual.ETag {
+			break
+		}
+		info = actual
+		nextStatus, nextRange := selectRead(c, info, false)
+		sameRange := (rng == nil && nextRange == nil) || (rng != nil && nextRange != nil && *rng == *nextRange)
+		if nextStatus == status && sameRange {
+			break
+		}
+		_ = body.Close()
+		body = nil
+		status, rng = nextStatus, nextRange
+	}
+
+	c.Status(status)
+	if tag := readETag(info); tag != "" {
+		c.Set("ETag", tag)
+	}
+	if !info.ModTime.IsZero() {
+		c.Set("Last-Modified", info.ModTime.UTC().Format(http.TimeFormat))
+	}
+	if status == http.StatusRequestedRangeNotSatisfiable {
+		c.Set("Content-Range", fmt.Sprintf("bytes */%d", info.Size))
+		return nil
+	}
+	if status == http.StatusPreconditionFailed {
+		return nil
 	}
 	if s.cfg.CacheControlMaxAge > 0 {
 		c.Set("Cache-Control", fmt.Sprintf("public, max-age=%d", s.cfg.CacheControlMaxAge))
 	}
+	if status == http.StatusNotModified {
+		return nil
+	}
+
+	ct := contentTypeFor(key)
+	c.Set("Content-Type", ct)
+	c.Set("Accept-Ranges", "bytes")
 	s.setDisposition(c, key, ct)
-
-	if headOnly {
-		c.Set("Content-Length", strconv.FormatInt(info.Size, 10))
-		return c.SendStatus(http.StatusOK)
-	}
-
-	// A single byte range (what media players ask for when seeking). Multi-range requests
-	// are rare from browsers and fall back to the whole object, which is still correct.
-	rng, ok := parseRange(c.Get("Range"), info.Size)
-	if c.Get("Range") != "" && !ok {
-		c.Set("Content-Range", fmt.Sprintf("bytes */%d", info.Size))
-		return c.SendStatus(http.StatusRequestedRangeNotSatisfiable)
-	}
-
-	body, _, err := s.st.Open(ctx, key, rng)
-	if err != nil {
-		return s.storageError(c, key, err)
-	}
-	var contentLen int64
+	contentLen := info.Size
 	if rng != nil {
 		contentLen = rng.End - rng.Start + 1
 		c.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", rng.Start, rng.End, info.Size))
-		c.Set("Content-Length", strconv.FormatInt(contentLen, 10))
-		c.Status(http.StatusPartialContent)
-	} else {
-		contentLen = info.Size
-		c.Set("Content-Length", strconv.FormatInt(contentLen, 10))
+	}
+	c.Set("Content-Length", strconv.FormatInt(contentLen, 10))
+	if headOnly {
+		return nil // SendStatus would synthesize "OK", overwriting Content-Length.
 	}
 	if contentLen >= 0 && contentLen <= int64(int(^uint(0)>>1)) {
 		return c.SendStream(body, int(contentLen))
@@ -168,38 +195,12 @@ func (s *Server) serveObject(c fiber.Ctx, key string, headOnly bool) error {
 	return c.SendStream(body)
 }
 
-func (s *Server) serveLocalFile(c fiber.Ctx, local storage.LocalPath, key string, headOnly bool) error {
-	info, err := s.st.Stat(c.Context(), key)
-	if err != nil {
-		return s.storageError(c, key, err)
-	}
-	p, err := local.Path(key)
-	if err != nil {
-		return s.storageError(c, key, err)
-	}
-	ct := contentTypeFor(key)
-	if headOnly {
-		c.Set("Content-Type", ct)
-		c.Set("Content-Length", strconv.FormatInt(info.Size, 10))
-		c.Set("Last-Modified", info.ModTime.UTC().Format(http.TimeFormat))
-		if s.cfg.CacheControlMaxAge > 0 {
-			c.Set("Cache-Control", fmt.Sprintf("public, max-age=%d", s.cfg.CacheControlMaxAge))
-		}
-		return c.SendStatus(http.StatusOK)
-	}
-	s.setDisposition(c, key, ct)
-	return c.SendFile(p, fiber.SendFile{
-		MaxAge:    s.cfg.CacheControlMaxAge,
-		ByteRange: true,
-	})
-}
-
 // setDisposition forces user-uploaded message attachments that a browser would *execute*
 // rather than display (HTML, SVG with scripts, unknown binaries) to download. Images,
 // video, audio, PDFs and plain text render inline as expected.
 func (s *Server) setDisposition(c fiber.Ctx, key, ct string) {
 	if strings.HasPrefix(key, "attachments/") && !inlineSafe(ct) {
-		c.Set("Content-Disposition", `attachment; filename="`+strings.ReplaceAll(path.Base(key), `"`, "")+`"`)
+		c.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(key)}))
 	}
 }
 
@@ -221,10 +222,16 @@ func parseRange(h string, size int64) (*storage.ByteRange, bool) {
 	if h == "" || strings.Contains(h, ",") {
 		return nil, true
 	}
-	if !strings.HasPrefix(h, "bytes=") {
+	unit, spec, ok := strings.Cut(h, "=")
+	if !ok {
 		return nil, false
 	}
-	spec := strings.TrimPrefix(h, "bytes=")
+	if !strings.EqualFold(unit, "bytes") {
+		return nil, true // Ignore unknown range units (RFC 9110 §14.2).
+	}
+	if strings.ContainsRune(spec, '+') {
+		return nil, false
+	}
 	start, end, found := strings.Cut(spec, "-")
 	if !found {
 		return nil, false

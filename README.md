@@ -25,10 +25,16 @@ Everything lives under `/v1/<key>`, where the key is an ordinary path like
 | Method | Auth | Behaviour |
 | --- | --- | --- |
 | `GET /v1/<key>` | none | The object, with `Cache-Control: max-age=$CACHE_CONTROL_MAX_AGE` and `Range` support for seeking in media. |
-| `HEAD /v1/<key>` | none | Size and type without the body. |
+| `HEAD /v1/<key>` | none | The same representation headers as a full GET, without opening the object body. |
 | `PUT /v1/<key>` | `Authorization: Bearer $UPLOAD_SECRET` | Stores the body. Content type is inferred from the key's extension. |
 | `DELETE /v1/<key>` | `Authorization: Bearer $UPLOAD_SECRET` | Removes it; 404 if it was not there. |
 | `GET /health` | none | `{"ok":true,...}` plus which storage backend is live. |
+
+GET and HEAD support conditional reads on both disk and S3. Cache clients can send
+`If-None-Match` or `If-Modified-Since` to revalidate without downloading the object.
+Disk ETags are weak metadata validators; bucket ETags are preserved. A single byte
+range can be requested with GET, optionally guarded by `If-Range`. MOV, HEIC and MKV
+types are recognized even on minimal container images.
 
 The bearer check is constant-time, and with `UPLOAD_SECRET` unset both mutating methods are
 refused — a read-only CDN, which is a reasonable way to run a replica.
