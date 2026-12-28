@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -229,5 +230,38 @@ func TestReplacedObjectUsesCurrentRangeAndLength(t *testing.T) {
 	head, _ := httpResult(t, srv, "HEAD", key, "")
 	if res.Header.Get("ETag") != head.Header.Get("ETag") {
 		t.Fatal("returned stale ETag after replacement")
+	}
+}
+
+type failedStatStore struct {
+	storage.Storage
+	err error
+}
+
+func (s failedStatStore) Stat(context.Context, string) (storage.ObjectInfo, error) {
+	return storage.ObjectInfo{}, s.err
+}
+
+func TestQuorumUncertaintyReturns503Not404(t *testing.T) {
+	// Even a combined error with one missing reply is not a confirmed delete.
+	st := failedStatStore{Storage: httpTestStore(t, "fs"), err: errors.Join(storage.ErrNotFound, storage.ErrInsufficientReplicas)}
+	srv, err := New(&config.Config{BodyLimitBytes: 1024, CacheControlMaxAge: 600}, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{"GET", "HEAD"} {
+		res, _ := httpResult(t, srv, method, "attachments/file.mov", "")
+		if res.StatusCode != 503 || res.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s ambiguous quorum: %d %q", method, res.StatusCode, res.Header.Get("Cache-Control"))
+		}
+	}
+	st.err = storage.ErrNotFound
+	srv, err = New(&config.Config{BodyLimitBytes: 1024}, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, _ := httpResult(t, srv, "GET", "attachments/file.mov", "")
+	if res.StatusCode != 404 {
+		t.Fatalf("confirmed absence: %d", res.StatusCode)
 	}
 }

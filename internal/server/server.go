@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -205,10 +206,16 @@ func (s *Server) setDisposition(c fiber.Ctx, key, ct string) {
 }
 
 func (s *Server) storageError(c fiber.Ctx, key string, err error) error {
-	switch err {
-	case storage.ErrInvalidKey:
+	switch {
+	case errors.Is(err, storage.ErrInvalidKey):
 		return c.Status(http.StatusBadRequest).JSON(fiber.Map{"error": "invalid key"})
-	case storage.ErrNotFound:
+	case errors.Is(err, storage.ErrInsufficientReplicas):
+		// Lack of quorum is not proof of absence. Do not send a cacheable 404,
+		// and let callers distinguish a temporary outage from an internal error.
+		log.Printf("nebula: %s %q: %v", c.Method(), key, err)
+		c.Set("Cache-Control", "no-store")
+		return c.SendStatus(http.StatusServiceUnavailable)
+	case errors.Is(err, storage.ErrNotFound):
 		return c.SendStatus(http.StatusNotFound)
 	}
 	log.Printf("nebula: %s %q: %v", c.Method(), key, err)
