@@ -15,6 +15,7 @@ import (
 func main() {
 	prefix := flag.String("prefix", "", "optional key prefix to reconcile (e.g. attachments/)")
 	prune := flag.Bool("prune-orphans", false, "delete minority-only objects left behind by quorum deletes while a replica was offline (requires all replicas reachable)")
+	paused := flag.Bool("writers-paused", false, "confirm all writers are stopped; allow replacing divergent copies and pruning orphan payloads")
 	timeout := flag.Duration("timeout", 30*time.Minute, "overall timeout for the repair pass")
 	flag.Parse()
 
@@ -55,7 +56,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	stats, err := rep.Repair(ctx, *prefix, storage.RepairOptions{PruneMinorityOrphans: *prune})
+	stats, err := rep.Repair(ctx, *prefix, storage.RepairOptions{PruneMinorityOrphans: *prune, WritersPaused: *paused})
 	if err != nil {
 		log.Fatalf("nebula-sync failed: %v", err)
 	}

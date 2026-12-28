@@ -115,8 +115,8 @@ func Load() (*Config, error) {
 				return nil, fmt.Errorf("S3_REPLICAS_JSON[%d] requires name and bucket", i)
 			}
 		}
-		if cfg.S3WriteQuorum < 0 || cfg.S3WriteQuorum > len(parsed) {
-			return nil, fmt.Errorf("S3_WRITE_QUORUM=%d is out of range for %d replicas", cfg.S3WriteQuorum, len(parsed))
+		if cfg.S3WriteQuorum != 0 && (cfg.S3WriteQuorum <= len(parsed)/2 || cfg.S3WriteQuorum > len(parsed)) {
+			return nil, fmt.Errorf("S3_WRITE_QUORUM=%d must be a strict majority of %d replicas", cfg.S3WriteQuorum, len(parsed))
 		}
 		cfg.S3Replicas = parsed
 	default:

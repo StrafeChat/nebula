@@ -28,6 +28,8 @@ type ObjectInfo struct {
 	ModTime     time.Time
 	ContentType string
 	ETag        string
+	// replicaVersion is private S3 user metadata, not an HTTP validator.
+	replicaVersion string
 }
 
 // ByteRange is a single HTTP range, already parsed and clamped by the caller; End is
